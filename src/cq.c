@@ -87,6 +87,36 @@ Vector *connections;
 // poll for events
 Vector *poll_fds = NULL;
 
+// A bare port retains the wildcard listener. An explicit address must be
+// numeric, and bind() decides whether it is available on this host.
+static bool parse_listener(const char *arg, char host[INET6_ADDRSTRLEN],
+                           const char **port) {
+  const char *separator = strrchr(arg, ':');
+  host[0] = '\0';
+  *port = arg;
+  if (separator) {
+    const char *begin = arg;
+    const char *end = separator;
+    int family = AF_INET;
+    if (*begin == '[') {
+      if (end - begin < 3 || end[-1] != ']') return false;
+      begin++;
+      end--;
+      family = AF_INET6;
+    }
+    size_t len = end - begin;
+    if (!len || len >= INET6_ADDRSTRLEN) return false;
+    memcpy(host, begin, len);
+    host[len] = '\0';
+    struct in6_addr address;
+    if (inet_pton(family, host, &address) != 1) return false;
+    *port = separator + 1;
+  }
+
+  if (**port == '\0' || strspn(*port, "0123456789") != strlen(*port)) return false;
+  return strtoul(*port, NULL, 10) <= 65535;
+}
+
 int main(int argc, char *argv[]) {
 
   if (argc < 4) {
@@ -99,7 +129,12 @@ int main(int argc, char *argv[]) {
    
   setbuf(stdout, NULL); // unbuffer STDOUT
 
-  char *listen_port = argv[1];
+  char listen_host[INET6_ADDRSTRLEN];
+  const char *listen_port;
+  if (!parse_listener(argv[1], listen_host, &listen_port)) {
+    usage();
+    return EXIT_FAILURE;
+  }
   char *send_group = argv[2]; // e.g. 239.255.255.250 for SSDP
   int send_port = atoi(argv[3]); // 0 if error, which is an invalid port
 
@@ -121,10 +156,8 @@ int main(int argc, char *argv[]) {
   addrinfo hints = {0};     // make sure the struct is empty
   hints.ai_family = AF_UNSPEC;     // don't care whether it's IPv4 or IPv6
   hints.ai_socktype = SOCK_STREAM; // TCP stream sockets
-  hints.ai_flags = AI_PASSIVE;     // fill in my IP for me
-
-  // NULL to assign the address of my local host to socket structures
-  rv = getaddrinfo(NULL, listen_port, &hints, &server_info);
+  hints.ai_flags = listen_host[0] ? AI_NUMERICHOST : AI_PASSIVE;
+  rv = getaddrinfo(listen_host[0] ? listen_host : NULL, listen_port, &hints, &server_info);
   if (rv != 0) {
     fprintf(stderr, "getaddrinfo(): %s\n", gai_strerror(rv));
     return EXIT_FAILURE;
@@ -295,7 +328,8 @@ static void usage(void) {
   static const char *usage[] = {
     "cq: a fixed sequencer for atomic broadcast",
     "",
-    "Usage: cq <tcp port> <multicast group> <multicast port>",
+    "Usage: cq [ip:]<tcp port> <multicast group> <multicast port>",
+    "  Specify IPv4:port or [IPv6]:port to bind to one local address.",
     "  Messages submitted over TCP are multicast",
     "  to the specified group and port, using nested",
     "  netstring framing.",

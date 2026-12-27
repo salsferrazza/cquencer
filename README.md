@@ -116,11 +116,17 @@ total 248
 ```
 cq: a fixed sequencer for atomic broadcast
 
-Usage: cq <tcp port> <multicast group> <multicast port>
+Usage: cq [ip:]<tcp port> <multicast group> <multicast port>
+  Specify IPv4:port or [IPv6]:port to bind to one local address.
   Messages submitted over TCP are multicast
   to the specified group and port, using nested
   netstring framing
   ```
+
+A port alone (e.g. `3001`) listens on the wildcard address as before. To
+restrict incoming connections to loopback, use `cq 127.0.0.1:3001 239.255.0.1 3002`
+or `cq '[::1]:3001' 239.255.0.1 3002`. An invalid or unavailable local IP
+makes startup fail. The multicast destination is independent of this setting.
 
 - `destn` is an example multicast destination that logs all received
   data to `STDOUT`
