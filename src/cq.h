@@ -1,3 +1,5 @@
+#include <netinet/in.h>
+
 // the max number of TCP connections that can wait in the queue
 #define CONNECTION_BACKLOG 512
 
@@ -26,7 +28,13 @@ Components of the maximum payload size are:
 
  */
 
-#define MAX_PAYLOAD_LENGTH MAX_FRAME_LENGTH - 36
+#define MAX_PAYLOAD_LENGTH (MAX_FRAME_LENGTH - 36)
+
+// maximum size of a payload netstring: "1464:" (5) + payload (1464) + "," (1) + '\0' (1)
+#define MAX_PAYLOAD_NS_LEN (MAX_PAYLOAD_LENGTH + 7)
+
+// maximum size of per-connection pipelined response buffer
+#define MAX_WRITE_BUFFER_LEN MAX_FRAME_LENGTH
 
 enum ConnectionState {
   CONN_STATE_REQ = 0,
@@ -46,17 +54,19 @@ typedef struct Vector Vector;
 typedef struct {
   int fd;
   enum ConnectionState state;
-  char *client_addr;
+  char client_addr[INET6_ADDRSTRLEN];
   int connected_at;
   int client_port;
   char read_buffer[MAX_FRAME_LENGTH];
-  char write_buffer[25]; // max size of netstrung sequence number
+  char write_buffer[MAX_WRITE_BUFFER_LEN];
 } Connection;
 
 static bool accept_new_connection(void);
+static bool append_write_buffer(Connection *conn, const char *data);
+static bool process_pending_signals(void);
 static void handle_tcp_io(Connection *conn);
 static void handle_udp_io(void);
-static void send_current_sequence_num(Connection *conn);
+static bool send_current_sequence_num(Connection *conn);
 static void now(char* datestr);
 static int secs(void);
 static void logfile_name(char* logname);
