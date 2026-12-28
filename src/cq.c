@@ -77,8 +77,14 @@ char udp_output_buffer[MAX_FRAME_LENGTH + 1];
 
 // storage necessary for each iteration of sequencing
 int total_msg_len, payload_len, seq_len = 0;
-char payload_ns[MAX_PAYLOAD_LENGTH + 1];
+char payload_ns[MAX_PAYLOAD_NS_LEN];
 char seq_ns[MAX_SEQ_NS_LEN]; // 20 + strlen("20:,") + null terminator
+
+// flags set in async-signal-safe handler and serviced in the event loop
+static volatile sig_atomic_t sigusr1_pending = 0;
+static volatile sig_atomic_t sigusr2_pending = 0;
+static volatile sig_atomic_t sighup_pending = 0;
+static volatile sig_atomic_t sigint_pending = 0;
 
 // a vector of Connection structs to store the active connections
 Vector *connections;
@@ -184,8 +190,9 @@ int main(int argc, char *argv[]) {
     // bind the socket to the address and port number
     rv = bind(tcp_fd, p->ai_addr, p->ai_addrlen);
     if (rv == -1) {
-      close(tcp_fd);
       perror("bind()");
+      close(tcp_fd);
+      tcp_fd = -1;
       continue;
     }
 
@@ -236,7 +243,10 @@ int main(int argc, char *argv[]) {
   
   // the event loop
   while (true) {
-    
+    if (process_pending_signals()) {
+      break;
+    }
+
     // clear the poll_fds vector
     vector_clear(poll_fds);
 
@@ -285,6 +295,9 @@ int main(int argc, char *argv[]) {
 
     // poll for active fds
     rv = poll(vector_data(poll_fds), vector_length(poll_fds), -1);
+    if (process_pending_signals()) {
+      break;
+    }
     if (rv == -1) {
       // this may happen when a signal interrupts execution,
       // so fast-forward to the next iteration of the loop
@@ -348,28 +361,50 @@ static bool accept_new_connection(void) {
     return false;
   }
 
-  // initialize static parser state for the new fd
-  if (conn_fd >= 0 && conn_fd < MAX_FDS) {
-    memset(&parsers[conn_fd], 0, sizeof(netstring_parser_t));
+  // reject fds we cannot index in parsers[]
+  if (conn_fd < 0 || conn_fd >= MAX_FDS) {
+    fprintf(stderr, "accept(): fd %d out of range [0, %d)\n", conn_fd, MAX_FDS);
+    close(conn_fd);
+    return false;
   }
 
-  // get the client IP and port into a usable format
-  char addr[addr_size];
-  sprintf(addr, "%s", inet_ntoa(((struct sockaddr_in *) &client_addr)->sin_addr));
-  int port = ntohs(((struct sockaddr_in *) &client_addr)->sin_port);
-    
+  // initialize static parser state for the new fd
+  memset(&parsers[conn_fd], 0, sizeof(netstring_parser_t));
+
   // creating the struct Conn
   Connection conn = {
     .fd = conn_fd,
     .state = CONN_STATE_REQ,
-    .client_addr = addr,
-    .client_port = port,
+    .client_port = 0,
     .connected_at = secs()
   };
+  conn.client_addr[0] = '\0';
   conn.write_buffer[0] = '\0'; // ensure clean buffer
 
+  // get the client IP and port into a usable format (IPv4 or IPv6)
+  if (client_addr.ss_family == AF_INET) {
+    struct sockaddr_in *s4 = (struct sockaddr_in *)&client_addr;
+    if (inet_ntop(AF_INET, &s4->sin_addr, conn.client_addr,
+                  sizeof(conn.client_addr)) == NULL) {
+      snprintf(conn.client_addr, sizeof(conn.client_addr), "unknown");
+    }
+    conn.client_port = ntohs(s4->sin_port);
+  } else if (client_addr.ss_family == AF_INET6) {
+    struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&client_addr;
+    if (inet_ntop(AF_INET6, &s6->sin6_addr, conn.client_addr,
+                  sizeof(conn.client_addr)) == NULL) {
+      snprintf(conn.client_addr, sizeof(conn.client_addr), "unknown");
+    }
+    conn.client_port = ntohs(s6->sin6_port);
+  } else {
+    snprintf(conn.client_addr, sizeof(conn.client_addr), "unknown");
+  }
+
   // add the connection to the connections vector
-  vector_push(connections, &conn);
+  if (!vector_push(connections, &conn)) {
+    close(conn_fd);
+    return false;
+  }
 
   return true;
 }
@@ -406,6 +441,10 @@ static void handle_tcp_io(Connection *conn) {
       return;
     }
 
+    if (conn->fd < 0 || conn->fd >= MAX_FDS) {
+      conn->state = CONN_STATE_END;
+      return;
+    }
     netstring_parser_t *p = &parsers[conn->fd];
     
     // Process TCP stream using netstring framing into the pre-allocated buffer
@@ -414,7 +453,12 @@ static void handle_tcp_io(Connection *conn) {
       
       if (p->state == 0) { // LENGTH
         if (c >= '0' && c <= '9') {
-          p->expected_len = p->expected_len * 10 + (c - '0');
+          size_t digit = (size_t)(c - '0');
+          if (p->expected_len > (MAX_PAYLOAD_LENGTH - digit) / 10) {
+            conn->state = CONN_STATE_END;
+            return;
+          }
+          p->expected_len = p->expected_len * 10 + digit;
         } else if (c == ':') {
           // Safeguard to prevent overflowing the static buffer
           if (p->expected_len > MAX_PAYLOAD_LENGTH) {
@@ -424,7 +468,10 @@ static void handle_tcp_io(Connection *conn) {
           p->state = (p->expected_len == 0) ? 2 : 1; 
         } else if (c == '\n' || c == '\r' || c == ' ') {
           // Allow loose whitespace fallback for manual telnet users
-          if (c == '\n') send_current_sequence_num(conn);
+          if (c == '\n' && !send_current_sequence_num(conn)) {
+            conn->state = CONN_STATE_END;
+            return;
+          }
         } else {
           // Framing error on unexpected character
           conn->state = CONN_STATE_END;
@@ -441,18 +488,42 @@ static void handle_tcp_io(Connection *conn) {
           // FRAME FULLY COMPLETED
           if (p->expected_len == 0) {
             // Heartbeat/query detected (0 length payload: "0:,")
-            send_current_sequence_num(conn);
+            if (!send_current_sequence_num(conn)) {
+              conn->state = CONN_STATE_END;
+              return;
+            }
           } else {
+            // Ensure response buffer can hold the worst-case seq_ns before
+            // mutating sequence_num or publishing to multicast
+            if (sizeof(conn->write_buffer) - strlen(conn->write_buffer) < MAX_SEQ_NS_LEN) {
+              conn->state = CONN_STATE_END;
+              return;
+            }
+
+            // Format payload netstring verbatim without risking truncation
+            payload_len = (int)p->expected_len;
+            int prefix_len = snprintf(payload_ns, sizeof(payload_ns), "%d:", payload_len);
+            if (prefix_len < 0 ||
+                (size_t)prefix_len + p->expected_len + 2 > sizeof(payload_ns)) {
+              conn->state = CONN_STATE_END;
+              return;
+            }
+            memcpy(payload_ns + prefix_len, p->buffer, p->expected_len);
+            payload_ns[prefix_len + p->expected_len] = ',';
+            payload_ns[prefix_len + p->expected_len + 1] = '\0';
+
             // Standard sequenced message payload
-            sprintf(sequence_chars, "%lu", ++sequence_num);
+            snprintf(sequence_chars, sizeof(sequence_chars), "%lu", ++sequence_num);
             seq_len = strlen(sequence_chars);
-            sprintf(seq_ns, "%d:%s,", seq_len, sequence_chars);
-            
-            payload_len = p->expected_len;
-            snprintf(payload_ns, MAX_PAYLOAD_LENGTH + 1, "%d:%s,", payload_len, p->buffer);
-            
+            snprintf(seq_ns, sizeof(seq_ns), "%d:%s,", seq_len, sequence_chars);
+
             total_msg_len = strlen(seq_ns) + strlen(payload_ns);
-            sprintf(udp_output_buffer, "%d:%s%s,", total_msg_len, seq_ns, payload_ns);
+            int frame_len = snprintf(udp_output_buffer, sizeof(udp_output_buffer),
+                                     "%d:%s%s,", total_msg_len, seq_ns, payload_ns);
+            if (frame_len < 0 || (size_t)frame_len >= sizeof(udp_output_buffer)) {
+              conn->state = CONN_STATE_END;
+              return;
+            }
 
             if (LOGMSG) {
               fprintf(logptr, "%s", udp_output_buffer);
@@ -461,8 +532,10 @@ static void handle_tcp_io(Connection *conn) {
             memset(udp_output_buffer, 0, MAX_FRAME_LENGTH);
 
             // populate TCP write buffer for client response
-            strcat(conn->write_buffer, seq_ns);
-            conn->state = CONN_STATE_RES;
+            if (!append_write_buffer(conn, seq_ns)) {
+              conn->state = CONN_STATE_END;
+              return;
+            }
           }
 
           // Reset parser state for next frame in the stream
@@ -478,11 +551,16 @@ static void handle_tcp_io(Connection *conn) {
       }
     }
    
-  } else if (conn->state == CONN_STATE_RES) {    
-    int bytes_sent =
-      send(conn->fd, conn->write_buffer, strlen(conn->write_buffer), 0);
-    if (bytes_sent == -1) {
+  } else if (conn->state == CONN_STATE_RES) {
+    size_t to_send = strlen(conn->write_buffer);
+    int bytes_sent = send(conn->fd, conn->write_buffer, to_send, 0);
+    if (bytes_sent <= 0) {
       conn->state = CONN_STATE_END;
+      return;
+    }
+    if ((size_t)bytes_sent < to_send) {
+      memmove(conn->write_buffer, conn->write_buffer + bytes_sent,
+              to_send - (size_t)bytes_sent + 1);
       return;
     }
     // Clear write buffer for the next request
@@ -519,30 +597,61 @@ static double get_mps(void) {
     return ((sequence_num - checkpoint_sequence_num) / (double) (secs() - checkpoint_epoch));      
 }
 
-static void send_current_sequence_num(Connection *conn) { 
-  strcat(conn->write_buffer, seq_ns); // Use strcat to support query pipelining
+static bool append_write_buffer(Connection *conn, const char *data) {
+  size_t cur = strlen(conn->write_buffer);
+  size_t add = strlen(data);
+  if (add >= sizeof(conn->write_buffer) - cur) {
+    return false;
+  }
+  memcpy(conn->write_buffer + cur, data, add + 1);
   conn->state = CONN_STATE_RES;
+  return true;
+}
+
+static bool send_current_sequence_num(Connection *conn) {
+  return append_write_buffer(conn, seq_ns);
 }
 
 static void handle_signals(const int sig) {
   switch(sig) {
   case SIGUSR1:
-    handle_sigusr1(sig);
+    sigusr1_pending = 1;
     break;
   case SIGUSR2:
-    handle_sigusr2(sig);
+    sigusr2_pending = 1;
     break;
   case SIGINT:
-    handle_sigint(sig);
+    sigint_pending = 1;
     break;
   case SIGHUP:
     if (RESET_SEQ_ON_SIGHUP) {
-      handle_sighup(sig);
+      sighup_pending = 1;
     }
     break;
   default:
     return;
   }
+}
+
+static bool process_pending_signals(void) {
+  if (sigint_pending) {
+    sigint_pending = 0;
+    handle_sigint(SIGINT);
+    return true;
+  }
+  if (sigusr1_pending) {
+    sigusr1_pending = 0;
+    handle_sigusr1(SIGUSR1);
+  }
+  if (sigusr2_pending) {
+    sigusr2_pending = 0;
+    handle_sigusr2(SIGUSR2);
+  }
+  if (sighup_pending) {
+    sighup_pending = 0;
+    handle_sighup(SIGHUP);
+  }
+  return false;
 }
 
 static void register_signals(void) {
@@ -553,7 +662,7 @@ static void register_signals(void) {
   sigaction(SIGHUP, &sigact, NULL);
   sigaction(SIGUSR1, &sigact, NULL);
   sigaction(SIGUSR2, &sigact, NULL);
-  sigaction(SIGHUP, &sigact, NULL);
+  sigaction(SIGINT, &sigact, NULL);
 }
 
 static void cleanup(void) {
@@ -586,27 +695,31 @@ static void cleanup(void) {
 }
 
 static void handle_sigusr2(int sig) {
-  for (int i = 0; i < vector_length(connections); i++) {
+  (void)sig;
+  for (size_t i = 0; i < vector_length(connections); i++) {
+    Connection *conn = vector_get(connections, i);
     fprintf(stderr, "%s:%d %d\n",
-            ((Connection*) vector_get(connections, i))->client_addr,
-            ((Connection*) vector_get(connections, i))->client_port,
-            ((Connection*) vector_get(connections, i))->connected_at);
+            conn->client_addr,
+            conn->client_port,
+            conn->connected_at);
   }
 }
 
 static void handle_sighup(int sig) {
+  (void)sig;
   // Reset sequence number without restarting the proces. Don't do it.
-  fprintf(stderr, "!!! sequence number reset request from %lu to 0 !!!", sequence_num);  
+  fprintf(stderr, "!!! sequence number reset request from %lu to 0 !!!", sequence_num);
   sequence_num = 0;
-  sprintf(sequence_chars, "%lu", sequence_num);
-  sprintf(seq_ns, "1:0,");
+  snprintf(sequence_chars, sizeof(sequence_chars), "%lu", sequence_num);
+  snprintf(seq_ns, sizeof(seq_ns), "1:0,");
 }
 
 static void handle_sigusr1(int sig) {
+  (void)sig;
   fprintf(stderr, "mps: %.2f, seq: %lu, tcp: %lu\n", get_mps(), sequence_num, vector_length(connections));
 }
 
 static void handle_sigint(int sig) {
-  // call exit manually because atexit() registered the cleanup function
-  exit(EXIT_SUCCESS);
+  (void)sig;
+  // called synchronously from the event loop; main() returns and runs atexit(cleanup)
 }
