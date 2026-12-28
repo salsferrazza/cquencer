@@ -53,6 +53,8 @@ typedef struct {
   char write_buffer[25]; // max size of netstrung sequence number
 } Connection;
 
+static bool parse_listener(const char *arg, char host[INET6_ADDRSTRLEN],
+                           const char **port);
 static bool accept_new_connection(void);
 static void handle_tcp_io(Connection *conn);
 static void handle_udp_io(void);
